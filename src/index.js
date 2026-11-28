@@ -11,6 +11,7 @@ import { installIteration, iterationActions } from './iteration.js'
 import { iterationStatuses } from './iteration-store.js'
 import { saveTaskEdit } from './task-edit.js'
 import { parseTaskCommands, phaseVerbs } from './task-commands.js'
+import { capabilityCatalog, capabilityPrompt } from './capabilities.js'
 
 export const name = 'dsh-personal-tasks'
 export const inject = ['tools', 'workingDirectory', 'systemPrompt', 'connection', 'schedule']
@@ -112,14 +113,24 @@ export function apply(ctx, config = {}) {
     return !turn?.scheduled && turn?.userText ? parseTaskCommands(turn.userText) : []
   }
 
-  installPanelApi(ctx, getStore, dailyReminders(ctx.schedule, config.reminderSessionId, serialize), (db, input) =>
-    serialize(() => applyEdit(db, input.id, input.updated_at, input.patch)))
+  function getCapabilities(iterationEnabled) {
+    return capabilityCatalog({ reminder: Boolean(config.reminderSessionId), iteration: iterationEnabled, iterationConfigured: iteration.enabled,
+      model: iterationEnabled ? iteration.route?.model : undefined, windows: process.platform === 'win32' })
+  }
+
+  installPanelApi(ctx, getStore, dailyReminders(ctx.schedule, config.reminderSessionId, serialize),
+    (db, input) => serialize(() => applyEdit(db, input.id, input.updated_at, input.patch)),
+    () => getCapabilities(iteration.enabled))
   ctx.systemPrompt.context({
     name: 'dsh-personal-tasks',
     order: 1000,
     required: true,
     interpolate: false,
-    text: ({ agent }) => agent && workspaceFor(agent.session) ? personalPrompt(getStore().getSettings(), iteration.isOwner(agent.session), iteration.route?.model) : '',
+    text: ({ agent }) => {
+      if (!agent || !workspaceFor(agent.session)) return ''
+      const owner = iteration.isOwner(agent.session)
+      return [capabilityPrompt(getCapabilities(owner)), personalPrompt(getStore().getSettings(), owner, iteration.route?.model)].join('\n')
+    },
   })
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start') {
@@ -157,6 +168,18 @@ export function apply(ctx, config = {}) {
       },
     })
   }
+
+  const stringArray = { type: 'array', items: { type: 'string' } }
+  const capabilitySchema = objectSchema({
+    id: { type: 'string' }, category: { type: 'string' }, title: { type: 'string' }, description: { type: 'string' },
+    how_to: { type: 'string' }, condition: { type: 'string' }, examples: stringArray, tools: stringArray, available: { type: 'boolean' },
+  }, ['id', 'category', 'title', 'description', 'how_to', 'examples', 'tools', 'available'])
+  register('personal_task_capabilities',
+    '读取本插件当前会话的功能说明、操作示例、配置条件和工具名。用户询问功能、遇到操作困难或提出可能与现有功能重叠的改进时先查此清单。只读取说明。',
+    objectSchema({}),
+    objectSchema({ capabilities: { type: 'array', items: capabilitySchema } }, ['capabilities']),
+    (_db, _args, _turn, exec) => ({ capabilities: getCapabilities(iteration.isOwner(exec.agent.session)) }),
+  )
 
   register(
     'personal_task_propose',

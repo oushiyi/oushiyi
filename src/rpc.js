@@ -3,7 +3,7 @@ import { TaskEditError } from './store.js'
 
 export const endpoint = 'dsh-personal-tasks'
 
-export function installPanelApi(ctx, getStore, daily, editTask) {
+export function installPanelApi(ctx, getStore, daily, editTask, getCapabilities) {
   ctx.connection.fetch.register({
     path: `/api/${endpoint}`,
     methods: ['POST'],
@@ -23,16 +23,20 @@ export function installPanelApi(ctx, getStore, daily, editTask) {
       let result
       try {
         const { method, payload } = message.payload
-        const store = getStore()
         let value
-        switch (method) {
-          case 'tasks.list': value = store.list({ status: payload.status, offset: payload.offset, limit: 25 }); break
-          case 'tasks.edit': value = await editTask(store, payload); break
-          case 'settings.get': value = store.getSettings(); break
-          case 'settings.set': value = store.saveSettings(payload); break
-          case 'daily.get': value = await daily.get(store); break
-          case 'daily.set': value = await daily.set(store, payload); break
-          default: throw new Error('未知的事项页面操作。')
+        if (method === 'capabilities.list') {
+          value = getCapabilities()
+        } else {
+          const store = getStore()
+          switch (method) {
+            case 'tasks.list': value = store.list({ status: payload.status, offset: payload.offset, limit: 25 }); break
+            case 'tasks.edit': value = await editTask(store, payload); break
+            case 'settings.get': value = store.getSettings(); break
+            case 'settings.set': value = store.saveSettings(payload); break
+            case 'daily.get': value = await daily.get(store); break
+            case 'daily.set': value = await daily.set(store, payload); break
+            default: throw new Error('未知的事项页面操作。')
+          }
         }
         result = { ok: true, value }
       } catch (error) {

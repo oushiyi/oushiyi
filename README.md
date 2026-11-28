@@ -2,6 +2,8 @@
 
 在 Harness 左侧打开「个人事项」。事项清单可按待处理、处理中、待复查、已结束等阶段筛选，并显示备注、截止时间和复查安排。「早晚提醒」可独立设置早间和晚间的发送时间或开关。「偏好与习惯」维护个人要求，「消息提示词」编辑文字、图片、文件和语音的预制提示词。
 
+「功能说明」列出已支持的操作、适用条件和用法示例。助理可调用 `personal_task_capabilities` 查询同一份说明，按当前会话权限判断功能是否可用，再决定直接处理还是提出新需求。
+
 通过 [dsh-im](https://github.com/xmanrui/dsh-im) 把个人微信机器人绑定到同一个 Harness 工作区，手机和电脑共用一份本地台账。Harness 执行定时安排，dsh-im 把结果投递到绑定的微信会话。
 
 ## 在微信里使用
@@ -43,7 +45,7 @@ npm test
 npm pack
 ```
 
-在 Harness 桌面端的「插件 → 添加插件」选择生成的 `dsh-personal-tasks-0.6.0.tgz`，启用后重启。Web 也可使用 `dsh plugin --profile web add <安装包绝对路径>`。
+在 Harness 桌面端的「插件 → 添加插件」选择生成的 `dsh-personal-tasks-0.6.1.tgz`，启用后重启。Web 也可使用 `dsh plugin --profile web add <安装包绝对路径>`。
 
 在本机创建一个独立的个人事项工作区。默认路径为 `$DSH_HOME/personal-tasks`，未设置 `DSH_HOME` 时为 `~/.dsh/personal-tasks`。若使用其他路径，在所用 profile 的 `cordis.patch.yml` 中加入以下配置并重启。把示例目录换成实际存在的本机目录。
 

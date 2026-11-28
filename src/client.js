@@ -22,6 +22,7 @@ window.__ModuleLoader__.load({
 .dpt-editor{max-width:850px;display:grid;gap:18px}.dpt-field{display:grid;gap:7px}.dpt-field label{font-weight:630}.dpt textarea{display:block;width:100%;min-height:108px;resize:vertical;border:1px solid light-dark(#dce1ed,#4b5162);border-radius:8px;background:light-dark(#f9faff,#191c25);color:inherit;padding:11px 12px;line-height:1.6}.dpt-prompt textarea{min-height:163px}.dpt-editor-actions{display:flex;align-items:center;gap:12px}.dpt-refresh{margin-left:auto}
 .dpt-daily{display:grid;gap:14px;max-width:850px}.dpt-reminder{display:grid;gap:14px}.dpt-reminder-fields{display:flex;gap:14px 24px;align-items:center;flex-wrap:wrap}.dpt-reminder-fields label{display:flex;align-items:center;gap:8px}.dpt-time{border:1px solid light-dark(#dce1ed,#4b5162);border-radius:8px;background:light-dark(#f9faff,#191c25);color:inherit;padding:7px 10px;font:inherit;width:6em}.dpt-time:focus-visible{outline:2px solid #6488f7;outline-offset:3px}.dpt-status[data-status=in_progress]{color:light-dark(#254c99,#b8d1ff);background:light-dark(#e8efff,#303e65)}.dpt-status[data-status=review]{color:light-dark(#744811,#ffd28b);background:light-dark(#fff2db,#51402b)}
 .dpt-dialog{width:min(94vw,560px);max-height:90vh;color:inherit;overflow:auto;margin:auto}.dpt-dialog::backdrop{background:#10172c66}.dpt-task-form{display:grid;gap:15px}.dpt-task-form textarea{min-height:75px}.dpt-task-form input{max-width:100%;min-width:0;border:1px solid light-dark(#dce1ed,#4b5162);border-radius:8px;background:light-dark(#f9faff,#191c25);color:inherit;font:inherit;padding:8px 10px}.dpt-task-form input:focus-visible{outline:2px solid #6488f7;outline-offset:3px}.dpt-task-form .dpt-field{gap:5px}.dpt-task-date-fields{display:flex;flex-wrap:wrap;gap:12px}.dpt-task-action{white-space:nowrap}
+.dpt-guide{display:grid;gap:26px}.dpt-guide-group{display:grid;gap:11px}.dpt-guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px}.dpt-guide-card{display:grid;gap:7px;align-content:start;line-height:1.55}.dpt-guide-card h3{font-size:15px;margin:0}.dpt-guide-examples{display:flex;flex-wrap:wrap;gap:5px;margin:2px 0 0;padding:0;list-style:none}.dpt-guide-examples li{background:light-dark(#eef2fc,#323a4d);border-radius:5px;padding:2px 7px;font-size:12px;overflow-wrap:anywhere}
 @media(max-width:680px){.dpt-inner{padding:23px 15px 28px}.dpt h1{font-size:23px}.dpt-card{padding:13px}.dpt-table td,.dpt-table th{padding:9px 6px}.dpt-table{min-width:540px}}
 `
 
@@ -249,15 +250,39 @@ window.__ModuleLoader__.load({
         Object.keys(reminderSlots).map(slot => h(ReminderEditor, { key: slot, slot, initial: data[slot], rpc })))
     }
 
+    function CapabilityGuide({ rpc }) {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      useEffect(() => {
+        const abort = new AbortController()
+        rpc('capabilities.list', {}, abort.signal).then(setData, error => {
+          if (!abort.signal.aborted) setError(error.message)
+        })
+        return () => abort.abort()
+      }, [rpc])
+      if (!data) return h('p', { role: error ? 'alert' : 'status' }, error || '正在读取功能说明…')
+      const categories = Map.groupBy(data, item => item.category)
+      return h('div', { className: 'dpt-guide' },
+        [...categories].map(([category, entries]) => h('section', { key: category, className: 'dpt-guide-group', 'aria-label': category },
+          h('h2', null, category),
+          h('div', { className: 'dpt-guide-grid' }, entries.map(item => h('article', { key: item.id, className: 'dpt-card dpt-guide-card' },
+            h('h3', null, item.title),
+            h('p', null, item.description),
+            h('p', null, item.how_to),
+            item.condition && h('p', { className: item.available ? 'dpt-caption' : 'dpt-error' }, item.condition),
+            item.examples.length > 0 && h('ul', { className: 'dpt-guide-examples', 'aria-label': '示例' },
+              item.examples.map(example => h('li', { key: example }, example)))))))))
+    }
+
     function Panel({ rpc }) {
       const [tab, setTab] = useState('tasks')
-      const tabs = { tasks: '事项清单', daily: '早晚提醒', preferences: '偏好与习惯', prompts: '消息提示词' }
+      const tabs = { tasks: '事项清单', daily: '早晚提醒', preferences: '偏好与习惯', prompts: '消息提示词', guide: '功能说明' }
+      const views = { tasks: TaskList, daily: DailySettings, preferences: SettingsEditor, prompts: SettingsEditor, guide: CapabilityGuide }
       return h('main', { className: 'dpt' }, h('div', { className: 'dpt-inner' },
         h('h1', null, '个人事项'),
         h('nav', { className: 'dpt-tabs', role: 'tablist', 'aria-label': '个人事项' }, Object.entries(tabs).map(([key, label]) =>
           h('button', { key, type: 'button', role: 'tab', className: 'dpt-tab', 'aria-selected': tab === key, onClick: () => setTab(key) }, label))),
-        h('div', { role: 'tabpanel', 'aria-label': tabs[tab] },
-          tab === 'tasks' ? h(TaskList, { rpc }) : tab === 'daily' ? h(DailySettings, { rpc }) : h(SettingsEditor, { tab, rpc }))))
+        h('div', { role: 'tabpanel', 'aria-label': tabs[tab] }, h(views[tab], { tab, rpc }))))
     }
 
     function SidebarIcon({ size = 16 }) {

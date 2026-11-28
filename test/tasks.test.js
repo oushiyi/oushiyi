@@ -133,6 +133,13 @@ test('tools only change the scoped ledger on an exact current user command', asy
     return (await response.json()).result
   }
   const settings = (await rpc('settings.get', {})).value
+  const { capabilities } = await call('capabilities', {})
+  assert.deepEqual((await rpc('capabilities.list', {})).value, capabilities)
+  assert.equal(capabilities.find(item => item.id === 'daily').available, true)
+  assert.equal(capabilities.find(item => item.id === 'iteration').available, false)
+  assert.ok(capabilities.flatMap(item => item.tools).every(name => tools.has(name)))
+  assert.match(prompt({ agent: { session } }), /功能|能力清单/)
+  assert.match(prompt({ agent: { session } }), /personal_task_capabilities/)
   assert.equal((await rpc('settings.set', { ...settings, habits: '周末复盘', image: '只输出图片里的事项' })).ok, true)
   assert.match(prompt({ agent: { session } }), /周末复盘.*\n/)
   assert.match(prompt({ agent: { session } }), /只输出图片里的事项/)
