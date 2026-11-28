@@ -3,6 +3,7 @@ import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { readPreferences, validatePreferences } from './preferences.js'
 import { nextDefaultCheck, validateCheck } from './reminders.js'
+import { prepareIterations } from './iteration-store.js'
 
 export const activePhases = Object.freeze({
   open: '待处理', in_progress: '处理中', review: '待复查',
@@ -128,6 +129,7 @@ export function openTaskStore(file, clock = () => new Date()) {
 
     return {
       close: () => db.close(),
+      iterations: prepareIterations(db, clock),
       getDailyTime(slot) { return readDailyTime.get(slot)?.time },
       saveDailyTime(slot, time) { writeDailyTime.run(slot, time) },
       getSettings() {

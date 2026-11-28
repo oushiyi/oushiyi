@@ -22,6 +22,12 @@
 
 发图片时，助理提取和事项有关的文字与可见信息，简短返回结论、期限和待确认点。优先用支持图片的模型。如果 dsh-im 只提供工作区内的图片文件，Windows 版可用系统 OCR 提取文字，具体识别语言取决于系统已安装的 OCR 语言。语音规则应用于渠道标明为语音转写的消息。
 
+## 在对话里迭代插件
+
+助理发现当前插件缺少某项能力时，会保存一条 `R-编号` 的开发需求并先问要不要做。回复 `确认需求 R-1` 后，它会给出 2–3 个可选方案和各自的取舍。回复 `选择方案 R-1 2` 后，它会使用一个单独的 Harness 开发会话和源码副本，自行修改并跑测试。你可随时问「查看开发 R-1」。测试通过后，它会告知修改和副本位置供你验收。失败时可回复 `重试开发 R-1`。
+
+在桌面配置的 `personal-tasks.config` 中同时设置 `reminderSessionId`、`iterationRepository`（本机已提交的插件源码仓库）和 `iterationDirectory`（开发副本目录）。三个目录，即源码库、开发副本目录和个人事项工作区，需要分别独立。需求确认和选择只接受绑定会话中的直接用户消息。开发副本从源码库的当前提交创建，使用 Harness 的工作区内修改权限，测试结果不会自动安装或发布。
+
 ## 本地安装
 
 本版面向 Harness `0.2.2-rc.5`，需要 Node.js 24 的 SQLite 模块，Harness 桌面端自带运行时。
@@ -33,7 +39,7 @@ npm test
 npm pack
 ```
 
-在 Harness 桌面端的「插件 → 添加插件」选择生成的 `dsh-personal-tasks-0.3.0.tgz`，启用后重启。Web 也可使用 `dsh plugin --profile web add <安装包绝对路径>`。
+在 Harness 桌面端的「插件 → 添加插件」选择生成的 `dsh-personal-tasks-0.4.0.tgz`，启用后重启。Web 也可使用 `dsh plugin --profile web add <安装包绝对路径>`。
 
 在本机创建一个独立的个人事项工作区。默认路径为 `$DSH_HOME/personal-tasks`，未设置 `DSH_HOME` 时为 `~/.dsh/personal-tasks`。若使用其他路径，在所用 profile 的 `cordis.patch.yml` 中加入以下配置并重启。把示例目录换成实际存在的本机目录。
 

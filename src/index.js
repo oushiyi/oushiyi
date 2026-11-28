@@ -7,6 +7,8 @@ import { ensureReminder, nextDefaultCheck, reminderRequest, validateCheck } from
 import { installPanelApi } from './rpc.js'
 import { dailyReminders } from './daily.js'
 import { extractImage } from './extract-image.js'
+import { installIteration, iterationActions } from './iteration.js'
+import { iterationStatuses } from './iteration-store.js'
 
 export const name = 'dsh-personal-tasks'
 export const inject = ['tools', 'workingDirectory', 'systemPrompt', 'connection', 'schedule']
@@ -46,15 +48,21 @@ export function apply(ctx, config = {}) {
   let store
   let queue = Promise.resolve()
   let closing = false
+  const iteration = installIteration(ctx, config, workspace)
   ctx.effect(() => async () => {
     closing = true
     await queue
+    await iteration.dispose()
     store?.close()
   })
 
   function getStore() {
     if (closing) throw new Error('个人事项插件正在重新加载。')
-    return store ??= openTaskStore(join(realpathSync(workspace), '.dsh-personal-tasks', 'tasks.sqlite'))
+    if (!store) {
+      store = openTaskStore(join(realpathSync(workspace), '.dsh-personal-tasks', 'tasks.sqlite'))
+      if (iteration.enabled) store.iterations.interrupt()
+    }
+    return store
   }
 
   function serialize(operation) {
@@ -77,7 +85,7 @@ export function apply(ctx, config = {}) {
     order: 1000,
     required: true,
     interpolate: false,
-    text: ({ agent }) => agent && workspaceFor(agent.session) ? personalPrompt(getStore().getSettings()) : '',
+    text: ({ agent }) => agent && workspaceFor(agent.session) ? personalPrompt(getStore().getSettings(), iteration.isOwner(agent.session)) : '',
   })
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start') {
@@ -133,6 +141,24 @@ export function apply(ctx, config = {}) {
       return db.propose(args)
     },
   )
+
+  if (iteration.enabled) {
+    const optionSchema = objectSchema({
+      name: { type: 'string' }, approach: { type: 'string' }, tradeoff: { type: 'string' },
+    }, ['name', 'approach', 'tradeoff'])
+    const options = { type: 'array', items: optionSchema }
+    const id = { type: 'string' }
+    register('personal_iteration',
+      '管理插件功能开发需求。发现功能缺口用 propose 保存摘要 requirement，然后询问是否要做。收到「确认需求 R-编号」才调用 confirm，再用 offer 保存 options 并向用户展示 2–3 种方案及取舍。收到「选择方案 R-编号 1」才用 choose 传 selection 开始隔离开发测试。可用「不做需求 R-编号」拒绝、用「重试开发 R-编号」重试。get 或 list 查询。',
+      objectSchema({ action: { type: 'string', enum: iterationActions }, id, requirement: { type: 'string' },
+        options, selection: { type: 'integer' } }, ['action']),
+      objectSchema({ items: { type: 'array', items: objectSchema({
+        id, requirement: { type: 'string' }, status: { type: 'string', enum: iterationStatuses }, options,
+        selected: { oneOf: [{ type: 'integer' }, { type: 'null' }] }, result: { type: 'string' },
+      }, ['id', 'requirement', 'status', 'options', 'selected', 'result']) } }, ['items']),
+      (db, args, turn, exec) => iteration.execute(db.iterations, args, turn, exec.agent),
+    )
+  }
 
   register(
     'personal_task_list',
