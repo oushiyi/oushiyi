@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
-import { activePhases, openTaskStore, parseTaskId } from './store.js'
+import { activePhases, openTaskStore, parseTaskId, TaskEditError } from './store.js'
 import { personalPrompt } from './preferences.js'
 import { ensureReminder, nextDefaultCheck, reminderRequest, validateCheck } from './reminders.js'
 import { installPanelApi } from './rpc.js'
@@ -9,6 +9,7 @@ import { dailyReminders } from './daily.js'
 import { extractImage } from './extract-image.js'
 import { installIteration, iterationActions } from './iteration.js'
 import { iterationStatuses } from './iteration-store.js'
+import { saveTaskEdit } from './task-edit.js'
 
 export const name = 'dsh-personal-tasks'
 export const inject = ['tools', 'workingDirectory', 'systemPrompt', 'connection', 'schedule']
@@ -79,7 +80,12 @@ export function apply(ctx, config = {}) {
     return undefined
   }
 
-  installPanelApi(ctx, getStore, dailyReminders(ctx.schedule, config.reminderSessionId, serialize))
+  function applyEdit(db, id, revision, patch, actorSessionId) {
+    return saveTaskEdit(db, db.planEdit(id, revision, patch), ctx.schedule, config.reminderSessionId, actorSessionId)
+  }
+
+  installPanelApi(ctx, getStore, dailyReminders(ctx.schedule, config.reminderSessionId, serialize), (db, input) =>
+    serialize(() => applyEdit(db, input.id, input.updated_at, input.patch)))
   ctx.systemPrompt.context({
     name: 'dsh-personal-tasks',
     order: 1000,
@@ -187,6 +193,40 @@ export function apply(ctx, config = {}) {
   )
 
   const idSchema = { type: 'string', pattern: '^T-[1-9][0-9]{0,14}$' }
+  const editSchema = objectSchema({
+    title: { type: 'string' }, note: { type: 'string' },
+    due: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'YYYY-MM-DD 或带时区的 ISO 8601 时间。明确要求清除时用 null。' },
+    check_at: { type: 'string', description: '带时区的未来 ISO 8601 时间。' },
+  })
+  register(
+    'personal_task_edit',
+    '修改已存在事项的标题、备注、截止时间或复查时间。用户要求修改时先用 preview 传入事项 id 和仅包含明确修改字段的 patch。显示变更前后，提示用户单独回复「确认修改 M-编号」。收到对应的真实用户确认消息才用 confirm 和 edit_id 保存。复查时间独立于截止时间，按北京时间理解。',
+    objectSchema({ action: { type: 'string', enum: ['preview', 'confirm'] }, id: idSchema, edit_id: { type: 'string' }, patch: editSchema }, ['action']),
+    objectSchema({ task: itemSchema, before: itemSchema, edit_id: { type: 'string' } }, ['task']),
+    (db, input, turn, exec) => {
+      if (!turn || !turn.userText || turn.scheduled) throw new TaskEditError('请由用户直接发送修改指令。')
+      const sessionId = exec.agent.session.id
+      return serialize(async () => {
+        exec.signal.throwIfAborted()
+        if (input.action === 'preview') {
+          const record = db.getRecord(input.id)
+          const plan = db.planEdit(input.id, record.updated_at, input.patch)
+          if (!Object.keys(plan.changes).length) return { task: plan.before }
+          return { task: plan.after, before: plan.before, edit_id: db.createEditDraft(sessionId, plan) }
+        }
+        if (input.action !== 'confirm' || typeof input.edit_id !== 'string') throw new TaskEditError('修改指令无效。')
+        const code = input.edit_id.toUpperCase()
+        if (turn.userText.replace(/\s+/g, ' ').toUpperCase() !== `确认修改 ${code}`) {
+          throw new TaskEditError(`请让用户单独发送「确认修改 ${code}」。`)
+        }
+        const draft = db.getEditDraft(sessionId, code)
+        const task = await applyEdit(db, draft.id, draft.revision, draft.patch, sessionId)
+        db.forgetEditDraft(sessionId, draft.number)
+        return { task }
+      })
+    },
+  )
+
   register(
     'personal_task_get',
     '按编号读取一条事项。收到定时复查时，先用它确认事项状态。',

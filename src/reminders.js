@@ -22,7 +22,7 @@ export function validateCheck(value, now = new Date()) {
 export function reminderRequest(id, at, sessionId) {
   return {
     title: `复查个人事项 ${id}`,
-    prompt: `事项复查 ${id}（${at}）。先调用 personal_task_get 查询当前状态。待处理或处理中时，提醒用户跟进，可回复「完成 ${id}」送复查。待复查时，提醒用户检查结果，确认后回复「复查通过 ${id}」。已结束或已取消时不要催办。回复简短，勿更改事项或新建提醒。`,
+    prompt: `事项复查 ${id}（${at}）。先调用 personal_task_get 查询当前状态。台账里的 check_at 须仍等于 ${at} 才提醒。待处理或处理中时，提醒用户跟进，可回复「完成 ${id}」送复查。待复查时，提醒用户检查结果，确认后回复「复查通过 ${id}」。已结束或已取消时不要催办。回复简短，勿更改事项或新建提醒。`,
     timing: { kind: 'at', at },
     target: { kind: 'session', sessionId },
   }

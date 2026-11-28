@@ -10,6 +10,7 @@ export const activePhases = Object.freeze({
 })
 const statuses = ['pending', ...Object.keys(activePhases), 'done', 'cancelled']
 const statusNames = { ...activePhases, pending: '待确认', done: '已结束', cancelled: '已取消' }
+export class TaskEditError extends Error {}
 const confirmedSql = "'open', 'in_progress', 'review'"
 const activeSql = `'pending', ${confirmedSql}`
 const taskTable = `
@@ -52,6 +53,10 @@ function initialize(db) {
         ON tasks (title_key, COALESCE(due, '')) WHERE status IN (${activeSql});
       CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS daily_defaults (slot TEXT PRIMARY KEY, time TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS task_edit_drafts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, task_id INTEGER NOT NULL,
+        original_revision TEXT NOT NULL, patch TEXT NOT NULL
+      ) STRICT;
     `)
     db.exec('COMMIT')
   } catch (error) {
@@ -66,13 +71,29 @@ function validDate(date) {
 }
 
 function normalizeDue(due) {
-  if (due === undefined) return null
+  if (due === undefined || due === null) return null
+  if (typeof due !== 'string') throw new Error('截止时间必须为有效日期。')
   if (/^\d{4}-\d{2}-\d{2}$/.test(due) && validDate(due)) return due
-  if (/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(due) && validDate(due.slice(0, 10))) {
+  if (/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(due) && validDate(due.slice(0, 10))) {
     const value = new Date(due)
     if (Number.isFinite(value.valueOf())) return value.toISOString()
   }
   throw new Error('截止时间必须是有效的 YYYY-MM-DD 或带时区的 ISO 8601 时间。')
+}
+
+function taskText(title, note) {
+  if (typeof title !== 'string' || typeof note !== 'string') throw new Error('标题和备注必须为文字。')
+  title = title.trim()
+  note = note.trim()
+  if (!title || title.length > 200 || note.length > 1000) {
+    throw new Error('事项标题须为 1–200 字，备注最多 1,000 字。')
+  }
+  return { title, note, titleKey: title.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase() }
+}
+
+function nextRevision(row, now) {
+  const previous = Date.parse(row.updated_at)
+  return new Date(Math.max(now.valueOf(), Number.isFinite(previous) ? previous + 1 : 0)).toISOString()
 }
 
 function taskView(row) {
@@ -122,6 +143,15 @@ export function openTaskStore(file, clock = () => new Date()) {
       UPDATE tasks SET status = ?, updated_at = ?, check_at = ?, schedule_id = ?, work_completed_at = ?, reviewed_at = ?
       WHERE id = ? AND status = ? RETURNING *
     `)
+    const edit = db.prepare(`
+      UPDATE OR IGNORE tasks SET title = ?, title_key = ?, note = ?, due = ?, check_at = ?,
+        check_explicit = ?, schedule_id = ?, updated_at = ?
+      WHERE id = ? AND updated_at = ? RETURNING *
+    `)
+    const draftInsert = db.prepare('INSERT INTO task_edit_drafts (session_id, task_id, original_revision, patch) VALUES (?, ?, ?, ?) RETURNING id')
+    const draftFind = db.prepare('SELECT * FROM task_edit_drafts WHERE session_id = ? AND id = ?')
+    const draftForget = db.prepare('DELETE FROM task_edit_drafts WHERE session_id = ? AND id = ?')
+    const draftPrune = db.prepare('DELETE FROM task_edit_drafts WHERE session_id = ? AND id NOT IN (SELECT id FROM task_edit_drafts WHERE session_id = ? ORDER BY id DESC LIMIT 30)')
     const readSettings = db.prepare('SELECT value FROM settings WHERE id = 1')
     const writeSettings = db.prepare('INSERT INTO settings VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value')
     const readDailyTime = db.prepare('SELECT time FROM daily_defaults WHERE slot = ?')
@@ -148,19 +178,14 @@ export function openTaskStore(file, clock = () => new Date()) {
       },
       get(id) { return taskView(this.getRecord(id)) },
       propose({ title, note = '', due, check_at }) {
-        title = title.trim()
-        note = note.trim()
-        if (!title || title.length > 200 || note.length > 1000) {
-          throw new Error('事项标题须为 1–200 字，备注最多 1,000 字。')
-        }
-        const titleKey = title.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase()
+        const text = taskText(title, note)
         const normalizedDue = normalizeDue(due)
         const now = clock()
         const check = check_at === undefined ? nextDefaultCheck(now) : validateCheck(check_at, now)
         db.exec('BEGIN IMMEDIATE')
         try {
-          const created = insert.get(title, titleKey, note, normalizedDue, check, Number(check_at !== undefined), now.toISOString(), now.toISOString())
-          const task = taskView(created ?? findActive.get(titleKey, normalizedDue))
+          const created = insert.get(text.title, text.titleKey, text.note, normalizedDue, check, Number(check_at !== undefined), now.toISOString(), now.toISOString())
+          const task = taskView(created ?? findActive.get(text.titleKey, normalizedDue))
           db.exec('COMMIT')
           return { created: Boolean(created), task }
         } catch (error) {
@@ -168,6 +193,51 @@ export function openTaskStore(file, clock = () => new Date()) {
           throw error
         }
       },
+      planEdit(id, revision, patch) {
+        try {
+          const row = this.getRecord(id)
+          if (row.updated_at !== revision) throw new Error('此事项已更新，请重新打开编辑或生成新的修改预览。')
+          const fields = ['title', 'note', 'due', 'check_at']
+          if (!patch || typeof patch !== 'object' || Array.isArray(patch) ||
+              !Object.keys(patch).every(key => fields.includes(key))) throw new Error('修改字段无效。')
+          const text = taskText(Object.hasOwn(patch, 'title') ? patch.title : row.title,
+            Object.hasOwn(patch, 'note') ? patch.note : row.note)
+          const due = Object.hasOwn(patch, 'due') ? normalizeDue(patch.due) : row.due
+          const next = { ...row, ...text, title_key: text.titleKey, due }
+          if (Object.hasOwn(patch, 'check_at') && next.check_at !== patch.check_at) {
+            if (row.status !== 'pending' && !Object.hasOwn(activePhases, row.status)) throw new Error('只有未结束、未取消的事项可以修改复查时间。')
+            next.check_at = validateCheck(patch.check_at, clock())
+          }
+          if (row.status === 'pending' || Object.hasOwn(activePhases, row.status)) {
+            const duplicate = findActive.get(next.title_key, next.due)
+            if (duplicate && duplicate.id !== row.id) throw new Error(`已有相同标题和截止时间的事项 T-${duplicate.id}。`)
+          }
+          const changes = Object.fromEntries(fields.filter(key => row[key] !== next[key]).map(key => [key, next[key]]))
+          return { row, next, changes, before: taskView(row), after: taskView(next) }
+        } catch (error) {
+          if (error.code) throw error
+          throw new TaskEditError(error.message)
+        }
+      },
+      saveEdit({ row, next, changes }, scheduleId) {
+        const saved = edit.get(next.title, next.title_key, next.note, next.due, next.check_at,
+          Object.hasOwn(changes, 'check_at') ? 1 : row.check_explicit, scheduleId,
+          nextRevision(row, clock()), row.id, row.updated_at)
+        if (!saved) throw new TaskEditError('事项已更新，或存在相同标题和截止时间的事项。请刷新后重试。')
+        return taskView(saved)
+      },
+      createEditDraft(sessionId, { row, changes }) {
+        const entry = draftInsert.get(sessionId, row.id, row.updated_at, JSON.stringify(changes))
+        draftPrune.run(sessionId, sessionId)
+        return `M-${entry.id}`
+      },
+      getEditDraft(sessionId, id) {
+        const number = /^M-([1-9]\d{0,14})$/i.exec(id)?.[1]
+        const draft = number && draftFind.get(sessionId, Number(number))
+        if (!draft) throw new TaskEditError('找不到这条修改预览，请重新描述你要修改的内容。')
+        return { number: draft.id, id: `T-${draft.task_id}`, revision: draft.original_revision, patch: JSON.parse(draft.patch) }
+      },
+      forgetEditDraft(sessionId, number) { draftForget.run(sessionId, number) },
       list({ status = 'unfinished', limit = 20, offset = 0 } = {}) {
         if (![...statuses, 'active', 'unfinished', 'all'].includes(status) || !Number.isInteger(limit) || limit < 1 || limit > 50 ||
             !Number.isSafeInteger(offset) || offset < 0) {
@@ -197,10 +267,10 @@ export function openTaskStore(file, clock = () => new Date()) {
         const { from, to } = changes[action]
         if (row.status === to) return { changed: false, task: taskView(row) }
         if (!from.includes(row.status)) throw new Error(`事项 ${id} 的当前状态为${statusNames[row.status]}（${row.status}），无法执行此操作。`)
-        const now = clock().toISOString()
-        const updated = transition.get(to, now, reminder?.check_at ?? row.check_at,
-          reminder?.schedule_id ?? row.schedule_id, action === 'done' ? now : row.work_completed_at,
-          action === 'finish' ? now : row.reviewed_at, row.id, row.status)
+        const now = clock()
+        const updated = transition.get(to, nextRevision(row, now), reminder?.check_at ?? row.check_at,
+          reminder?.schedule_id ?? row.schedule_id, action === 'done' ? now.toISOString() : row.work_completed_at,
+          action === 'finish' ? now.toISOString() : row.reviewed_at, row.id, row.status)
         if (updated) return { changed: true, task: taskView(updated) }
         const current = findById.get(row.id)
         if (current?.status === to) return { changed: false, task: taskView(current) }

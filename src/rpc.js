@@ -1,8 +1,9 @@
 import { DailySettingError } from './daily.js'
+import { TaskEditError } from './store.js'
 
 export const endpoint = 'dsh-personal-tasks'
 
-export function installPanelApi(ctx, getStore, daily) {
+export function installPanelApi(ctx, getStore, daily, editTask) {
   ctx.connection.fetch.register({
     path: `/api/${endpoint}`,
     methods: ['POST'],
@@ -26,6 +27,7 @@ export function installPanelApi(ctx, getStore, daily) {
         let value
         switch (method) {
           case 'tasks.list': value = store.list({ status: payload.status, offset: payload.offset, limit: 25 }); break
+          case 'tasks.edit': value = await editTask(store, payload); break
           case 'settings.get': value = store.getSettings(); break
           case 'settings.set': value = store.saveSettings(payload); break
           case 'daily.get': value = await daily.get(store); break
@@ -35,7 +37,8 @@ export function installPanelApi(ctx, getStore, daily) {
         result = { ok: true, value }
       } catch (error) {
         console.warn('[dsh-personal-tasks] panel request failed:', error.name)
-        const message = error instanceof DailySettingError ? error.message : '无法读取或保存，请检查事项工作区和输入后重试。'
+        const message = error instanceof DailySettingError || error instanceof TaskEditError ? error.message
+          : '无法读取或保存，请检查事项工作区和输入后重试。'
         result = { ok: false, error: { code: 'personal-tasks/request', details: {}, message } }
       }
       return Response.json({ type: 'server-response', rpcId: message.rpcId, result })

@@ -2,13 +2,16 @@ window.__ModuleLoader__.load({
   id: 'dsh-personal-tasks',
   factory: require => {
     const React = require('react')
-    const { createElement: h, useEffect, useState } = React
+    const { createElement: h, useEffect, useRef, useState } = React
     const panelId = 'dsh-personal-tasks'
     const statuses = { active: '未结事项', open: '待处理', in_progress: '处理中', review: '待复查', done: '已结束', pending: '待确认', cancelled: '已取消', all: '全部' }
     const promptTypes = { text: '文字', image: '图片', file: '文件', voice: '语音' }
     const reminderSlots = { morning: '早间提醒', evening: '晚间提醒' }
     const time = new Intl.DateTimeFormat('zh-CN', {
       timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    })
+    const editorTime = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
     })
     const styles = `
 .dpt{height:100%;overflow:auto;box-sizing:border-box;color:inherit;font:inherit;background:light-dark(#f8f9fc,#171920)}
@@ -18,6 +21,7 @@ window.__ModuleLoader__.load({
 .dpt-scroll{overflow-x:auto;margin-top:18px}.dpt-table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}.dpt-table th{font-size:12px;opacity:.65;font-weight:600;white-space:nowrap}.dpt-table td,.dpt-table th{padding:12px 10px;border-bottom:1px solid light-dark(#edf0f6,#363a49);vertical-align:top}.dpt-table tbody tr:last-child td{border-bottom:0}.dpt-title{font-weight:650;overflow-wrap:anywhere}.dpt-note{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:4px!important;max-width:54ch}.dpt-id,.dpt-date,.dpt-status{white-space:nowrap}.dpt-status{font-size:12px;border-radius:999px;padding:3px 8px;color:light-dark(#38445c,#dce3fa);background:light-dark(#eef1f7,#373e50)}.dpt-status[data-status=open]{color:light-dark(#245343,#a2dfc2);background:light-dark(#e6f4ec,#263d37)}.dpt-empty{padding:35px 10px!important;text-align:center;opacity:.7}.dpt-pagination{justify-content:flex-end;margin-top:14px}
 .dpt-editor{max-width:850px;display:grid;gap:18px}.dpt-field{display:grid;gap:7px}.dpt-field label{font-weight:630}.dpt textarea{display:block;width:100%;min-height:108px;resize:vertical;border:1px solid light-dark(#dce1ed,#4b5162);border-radius:8px;background:light-dark(#f9faff,#191c25);color:inherit;padding:11px 12px;line-height:1.6}.dpt-prompt textarea{min-height:163px}.dpt-editor-actions{display:flex;align-items:center;gap:12px}.dpt-refresh{margin-left:auto}
 .dpt-daily{display:grid;gap:14px;max-width:850px}.dpt-reminder{display:grid;gap:14px}.dpt-reminder-fields{display:flex;gap:14px 24px;align-items:center;flex-wrap:wrap}.dpt-reminder-fields label{display:flex;align-items:center;gap:8px}.dpt-time{border:1px solid light-dark(#dce1ed,#4b5162);border-radius:8px;background:light-dark(#f9faff,#191c25);color:inherit;padding:7px 10px;font:inherit;width:6em}.dpt-time:focus-visible{outline:2px solid #6488f7;outline-offset:3px}.dpt-status[data-status=in_progress]{color:light-dark(#254c99,#b8d1ff);background:light-dark(#e8efff,#303e65)}.dpt-status[data-status=review]{color:light-dark(#744811,#ffd28b);background:light-dark(#fff2db,#51402b)}
+.dpt-dialog{width:min(94vw,560px);max-height:90vh;color:inherit;overflow:auto;margin:auto}.dpt-dialog::backdrop{background:#10172c66}.dpt-task-form{display:grid;gap:15px}.dpt-task-form textarea{min-height:75px}.dpt-task-form input{max-width:100%;min-width:0;border:1px solid light-dark(#dce1ed,#4b5162);border-radius:8px;background:light-dark(#f9faff,#191c25);color:inherit;font:inherit;padding:8px 10px}.dpt-task-form input:focus-visible{outline:2px solid #6488f7;outline-offset:3px}.dpt-task-form .dpt-field{gap:5px}.dpt-task-date-fields{display:flex;flex-wrap:wrap;gap:12px}.dpt-task-action{white-space:nowrap}
 @media(max-width:680px){.dpt-inner{padding:23px 15px 28px}.dpt h1{font-size:23px}.dpt-card{padding:13px}.dpt-table td,.dpt-table th{padding:9px 6px}.dpt-table{min-width:540px}}
 `
 
@@ -28,12 +32,81 @@ window.__ModuleLoader__.load({
       return Number.isNaN(date.valueOf()) ? value : time.format(date)
     }
 
+    function chinaInputs(value) {
+      if (!value || !value.includes('T')) return [value ?? '', '']
+      const date = new Date(value)
+      const parts = Object.fromEntries(editorTime.formatToParts(date).map(({ type, value }) => [type, value]))
+      return [`${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`, `${parts.hour}:${parts.minute}`]
+    }
+
+    function TaskEditor({ task, rpc, onClose, onSave }) {
+      const dialog = useRef(null)
+      const [dueDate, dueTime] = chinaInputs(task.due)
+      const [checkDate, checkTime] = chinaInputs(task.check_at)
+      const [title, setTitle] = useState(task.title)
+      const [note, setNote] = useState(task.note)
+      const [date, setDate] = useState(dueDate)
+      const [hour, setHour] = useState(dueTime)
+      const [check, setCheck] = useState(checkDate && `${checkDate}T${checkTime}`)
+      const [saving, setSaving] = useState(false)
+      const [error, setError] = useState('')
+      const oldCheck = checkDate && `${checkDate}T${checkTime}`
+      const checkEditable = task.status !== 'done' && task.status !== 'cancelled'
+      const changed = title !== task.title || note !== task.note || date !== dueDate || hour !== dueTime || check !== oldCheck
+      useEffect(() => {
+        const element = dialog.current
+        element.showModal()
+        return () => element.close()
+      }, [])
+
+      async function save(event) {
+        event.preventDefault()
+        const patch = {}
+        if (title !== task.title) patch.title = title
+        if (note !== task.note) patch.note = note
+        if (date !== dueDate || hour !== dueTime) patch.due = date ? (hour ? `${date}T${hour}:00+08:00` : date) : null
+        if (check !== oldCheck) patch.check_at = `${check}:00+08:00`
+        setError('')
+        setSaving(true)
+        try {
+          await rpc('tasks.edit', { id: task.id, updated_at: task.updated_at, patch })
+          onSave()
+        } catch (error) {
+          setError(error.message)
+          setSaving(false)
+        }
+      }
+
+      return h('dialog', { ref: dialog, className: 'dpt-card dpt-dialog', 'aria-labelledby': 'dpt-task-edit-title',
+        onCancel: event => { event.preventDefault(); if (!saving) onClose() } },
+      h('form', { className: 'dpt-task-form', onSubmit: save },
+        h('h2', { id: 'dpt-task-edit-title' }, `编辑事项 ${task.id}`),
+        h('label', { className: 'dpt-field' }, '标题', h('input', { autoFocus: true, required: true, maxLength: 200,
+          value: title, onChange: event => setTitle(event.target.value), disabled: saving })),
+        h('label', { className: 'dpt-field' }, '备注', h('textarea', { maxLength: 1000, value: note,
+          onChange: event => setNote(event.target.value), disabled: saving })),
+        h('div', { className: 'dpt-task-date-fields' },
+          h('label', { className: 'dpt-field' }, '截止日期', h('input', { type: 'date', value: date, disabled: saving,
+            onChange: event => { setDate(event.target.value); if (!event.target.value) setHour('') } })),
+          h('label', { className: 'dpt-field' }, '截止时间（可选）', h('input', { type: 'time', value: hour,
+            disabled: saving || !date, onChange: event => setHour(event.target.value) }))),
+        checkEditable && h('label', { className: 'dpt-field' }, '复查时间', h('input', { type: 'datetime-local',
+          value: check, required: Boolean(oldCheck), disabled: saving, onChange: event => setCheck(event.target.value) })),
+        h('p', { className: 'dpt-caption' }, '时间使用北京时间。'),
+        error && h('p', { className: 'dpt-error', role: 'alert' }, error),
+        h('div', { className: 'dpt-editor-actions' },
+          h('button', { type: 'submit', className: 'dpt-btn dpt-primary', disabled: saving || !changed }, saving ? '保存中…' : '保存修改'),
+          h('button', { type: 'button', className: 'dpt-btn', disabled: saving, onClick: onClose }, '取消'))))
+    }
+
     function TaskList({ rpc }) {
       const [status, setStatus] = useState('active')
       const [page, setPage] = useState(0)
       const [refresh, reload] = useState(0)
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
+      const [editing, setEditing] = useState(null)
+      const [feedback, setFeedback] = useState('')
       useEffect(() => {
         const abort = new AbortController()
         setData(null)
@@ -51,17 +124,25 @@ window.__ModuleLoader__.load({
           task.reviewed_at && h('div', { className: 'dpt-caption' }, `复查于 ${dateLabel(task.reviewed_at)}`)),
         h('td', { className: 'dpt-date', title: task.due }, dateLabel(task.due)),
         h('td', { className: 'dpt-date', title: task.check_at }, dateLabel(task.check_at),
-          task.check_at && task.status === 'pending' && h('div', { className: 'dpt-caption' }, '确认后提醒'))))
+          task.check_at && task.status === 'pending' && h('div', { className: 'dpt-caption' }, '确认后提醒')),
+        h('td', { className: 'dpt-task-action' }, h('button', { className: 'dpt-btn', type: 'button', 'aria-label': `编辑 ${task.id}`,
+          onClick: () => { setEditing(task); setFeedback('') } }, '编辑'))))
       return h('section', { className: 'dpt-card', 'aria-label': '事项清单' },
         h('div', { className: 'dpt-toolbar' },
           h('div', { className: 'dpt-filter', 'aria-label': '按状态筛选' }, Object.entries(statuses).map(([key, label]) =>
             h('button', { key, className: 'dpt-chip', type: 'button', 'aria-pressed': status === key, onClick: () => { setStatus(key); setPage(0) } }, label))),
           h('button', { type: 'button', className: 'dpt-btn dpt-refresh', onClick: () => reload(value => value + 1) }, '刷新')),
         error && h('p', { className: 'dpt-feedback dpt-error', role: 'alert' }, error),
+        feedback && h('p', { className: 'dpt-feedback', role: 'status' }, feedback),
         h('div', { className: 'dpt-scroll' }, h('table', { className: 'dpt-table' },
-          h('thead', null, h('tr', null, ['编号', '事项', '阶段', '截止时间', '复查安排 · 北京时间'].map(label => h('th', { key: label, scope: 'col' }, label)))),
+          h('thead', null, h('tr', null, ['编号', '事项', '阶段', '截止时间', '复查安排 · 北京时间', '操作'].map(label => h('th', { key: label, scope: 'col' }, label)))),
           h('tbody', null, rows?.length ? rows : h('tr', null,
-            h('td', { className: 'dpt-empty', colSpan: 5 }, error ? '清单暂不可用' : data ? '此状态下暂无事项' : '正在读取事项…'))))),
+            h('td', { className: 'dpt-empty', colSpan: 6 }, error ? '清单暂不可用' : data ? '此状态下暂无事项' : '正在读取事项…'))))),
+        editing && h(TaskEditor, { key: editing.id, task: editing, rpc, onClose: () => setEditing(null), onSave: () => {
+          setFeedback(`${editing.id} 已更新`)
+          setEditing(null)
+          reload(value => value + 1)
+        } }),
         (page > 0 || data?.has_more) && h('div', { className: 'dpt-pagination' },
           h('button', { type: 'button', className: 'dpt-btn', disabled: page === 0, onClick: () => setPage(page - 1) }, '上一页'),
           h('span', { className: 'dpt-caption' }, `${page + 1}`),

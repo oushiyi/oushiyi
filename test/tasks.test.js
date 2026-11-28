@@ -52,6 +52,7 @@ test('tools only change the scoped ledger on an exact current user command', asy
   const workspace = mkdtempSync(join(tmpdir(), 'dsh-personal-tools-'))
   const tools = new Map()
   const schedules = new Map()
+  let failScheduleUpdate = false
   let route
   let prompt
   let observe
@@ -64,13 +65,15 @@ test('tools only change the scoped ledger on an exact current user command', asy
     schedule: {
       catalog: async () => [...schedules.values()],
       create: async request => {
-        const item = { ...request, ...dailyRecord(request.timing), id: `schedule-${schedules.size + 1}`, status: 'active' }
+        const item = { ...request, ...scheduleRecord(request.timing), id: `schedule-${schedules.size + 1}`, status: 'active' }
         schedules.set(item.id, item)
         return item
       },
+      view: async ({ id }) => schedules.get(id) ?? { code: 'schedule_not_found' },
       edit: async ({ id, action, patch }) => {
         if (action === 'delete') return { deleted: schedules.delete(id) }
-        const item = { ...schedules.get(id), ...dailyRecord(patch.timing) }
+        if (failScheduleUpdate) throw new Error('injected scheduler failure')
+        const item = { ...schedules.get(id), ...patch, ...scheduleRecord(patch.timing) }
         if (patch.active !== undefined) item.status = patch.active ? 'active' : 'paused'
         schedules.set(id, item)
         return item
@@ -135,6 +138,40 @@ test('tools only change the scoped ledger on an exact current user command', asy
   assert.equal(prompt({ agent: other.agent }), '')
   assert.equal((await rpc('tasks.list', { status: 'open', offset: 0 })).value.tasks[0].id, task.id)
   assert.equal((await rpc('settings.set', { habits: 'incomplete' })).ok, false)
+  const patch = { title: '发送新报价', note: '客户确认后发送', due: '2026-12-04', check_at: new Date(Date.now() + 86_400_000).toISOString() }
+  const editPayload = { id: task.id, updated_at: confirmed.task.updated_at, patch }
+  failScheduleUpdate = true
+  assert.match((await rpc('tasks.edit', editPayload)).error.message, /复查提醒未能更新/)
+  assert.equal((await call('get', { id: task.id })).title, task.title)
+  assert.equal(schedules.get('schedule-1').scheduledAt, confirmed.task.check_at)
+  failScheduleUpdate = false
+  const edited = (await rpc('tasks.edit', editPayload)).value
+  assert.equal(edited.title, patch.title)
+  assert.equal(edited.due, patch.due)
+  assert.equal(edited.status, 'open')
+  assert.equal(schedules.get('schedule-1').scheduledAt, patch.check_at)
+  assert.equal(schedules.size, 1)
+  assert.match((await rpc('tasks.edit', editPayload)).error.message, /事项已更新/)
+  emit('turn/start')
+  message('user', `把 ${task.id} 的截止时间清除`)
+  const preview = await call('edit', { action: 'preview', id: task.id, patch: { due: null } })
+  assert.equal(preview.before.due, patch.due)
+  assert.equal(preview.task.due, undefined)
+  assert.equal((await call('get', { id: task.id })).due, patch.due)
+  await assert.rejects(call('edit', { action: 'confirm', edit_id: preview.edit_id }), /单独发送/)
+  emit('turn/end')
+  emit('turn/start')
+  message('schedule', `确认修改 ${preview.edit_id}`)
+  await assert.rejects(call('edit', { action: 'confirm', edit_id: preview.edit_id }), /由用户直接/)
+  emit('turn/end')
+  emit('turn/start')
+  message('user', `确认修改 ${preview.edit_id}`)
+  const chatEdit = await call('edit', { action: 'confirm', edit_id: preview.edit_id })
+  assert.equal(chatEdit.task.due, undefined)
+  assert.equal(chatEdit.task.check_at, patch.check_at)
+  assert.equal(schedules.get('schedule-1').scheduledAt, patch.check_at)
+  assert.equal(schedules.size, 1)
+  emit('turn/end')
   const initialDaily = (await rpc('daily.get', {})).value
   assert.deepEqual(initialDaily.morning, { enabled: false, time: '10:00', next_at: null })
   assert.deepEqual(initialDaily.evening, { enabled: false, time: '23:00', next_at: null })
@@ -169,7 +206,8 @@ test('tools only change the scoped ledger on an exact current user command', asy
   assert.equal(schedules.has('schedule-1'), false)
 })
 
-function dailyRecord(timing) {
+function scheduleRecord(timing) {
+  if (timing?.kind === 'at') return { kind: 'at', scheduledAt: timing.at }
   if (timing?.kind !== 'daily') return {}
   return { kind: 'daily', time: `${timing.daily.time}.000`, timeZone: timing.daily.time_zone, scheduledAt: '2026-12-01T02:00:00.000Z' }
 }
