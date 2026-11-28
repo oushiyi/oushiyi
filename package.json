@@ -1,0 +1,22 @@
+{
+  "name": "dsh-personal-tasks",
+  "version": "0.1.0",
+  "description": "Local personal task ledger for DeepSeek Harness and dsh-im",
+  "type": "module",
+  "main": "src/index.js",
+  "files": ["src", "cordis.patch.yml"],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=24",
+    "dsh": "0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oushiyi/oushiyi.git"
+  }
+}
