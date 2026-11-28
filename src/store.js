@@ -4,7 +4,60 @@ import { DatabaseSync } from 'node:sqlite'
 import { readPreferences, validatePreferences } from './preferences.js'
 import { nextDefaultCheck, validateCheck } from './reminders.js'
 
-const statuses = ['pending', 'open', 'done', 'cancelled']
+export const activePhases = Object.freeze({
+  open: '待处理', in_progress: '处理中', review: '待复查',
+})
+const statuses = ['pending', ...Object.keys(activePhases), 'done', 'cancelled']
+const statusNames = { ...activePhases, pending: '待确认', done: '已结束', cancelled: '已取消' }
+const confirmedSql = "'open', 'in_progress', 'review'"
+const activeSql = `'pending', ${confirmedSql}`
+const taskTable = `
+  CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, title_key TEXT NOT NULL, note TEXT NOT NULL, due TEXT,
+    check_at TEXT, check_explicit INTEGER NOT NULL DEFAULT 0, schedule_id TEXT,
+    status TEXT NOT NULL CHECK (status IN (${activeSql}, 'done', 'cancelled')),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    work_completed_at TEXT, reviewed_at TEXT
+  ) STRICT;
+`
+
+function initialize(db) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const old = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'tasks' AND type = 'table'").get()
+    const columns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map(column => column.name))
+    if (old && !columns.has('reviewed_at')) {
+      const hasSequence = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_sequence'").get()
+      const previousSequence = hasSequence ? db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'tasks'").get()?.seq : undefined
+      db.exec('ALTER TABLE tasks RENAME TO tasks_before_phases')
+      db.exec(taskTable)
+      db.exec(`
+        INSERT INTO tasks (id, title, title_key, note, due, check_at, check_explicit, schedule_id, status, created_at, updated_at)
+        SELECT id, title, title_key, note, due, ${columns.has('check_at') ? 'check_at' : 'NULL'},
+          ${columns.has('check_explicit') ? 'check_explicit' : '0'}, ${columns.has('schedule_id') ? 'schedule_id' : 'NULL'},
+          status, created_at, updated_at FROM tasks_before_phases;
+        DROP TABLE tasks_before_phases;
+      `)
+      if (previousSequence !== undefined) {
+        const saved = db.prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'tasks'").run(previousSequence)
+        if (!saved.changes) db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('tasks', ?)").run(previousSequence)
+      }
+    } else {
+      db.exec(taskTable)
+    }
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_identity
+        ON tasks (title_key, COALESCE(due, '')) WHERE status IN (${activeSql});
+      CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS daily_defaults (slot TEXT PRIMARY KEY, time TEXT NOT NULL) STRICT;
+    `)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
 
 function validDate(date) {
   const value = new Date(`${date}T00:00:00.000Z`)
@@ -28,8 +81,10 @@ function taskView(row) {
     note: row.note,
     ...(row.due === null ? {} : { due: row.due }),
     ...(row.check_at === null ? {} : { check_at: row.check_at }),
-    reminder_scheduled: row.status === 'open' && row.schedule_id !== null,
+    reminder_scheduled: Object.hasOwn(activePhases, row.status) && row.schedule_id !== null,
     status: row.status,
+    ...(row.work_completed_at === null ? {} : { work_completed_at: row.work_completed_at }),
+    ...(row.reviewed_at === null ? {} : { reviewed_at: row.reviewed_at }),
     created_at: row.created_at,
     updated_at: row.updated_at,
   }
@@ -45,57 +100,36 @@ export function openTaskStore(file, clock = () => new Date()) {
   mkdirSync(dirname(file), { recursive: true })
   const db = new DatabaseSync(file, { timeout: 5000 })
   try {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS tasks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        title_key TEXT NOT NULL,
-        note TEXT NOT NULL,
-        due TEXT,
-        check_at TEXT,
-        check_explicit INTEGER NOT NULL DEFAULT 0,
-        schedule_id TEXT,
-        status TEXT NOT NULL CHECK (status IN ('pending', 'open', 'done', 'cancelled')),
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      ) STRICT;
-      CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_identity
-        ON tasks (title_key, COALESCE(due, '')) WHERE status IN ('pending', 'open');
-      CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL) STRICT;
-    `)
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      const columns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map(column => column.name))
-      if (!columns.has('check_at')) db.exec('ALTER TABLE tasks ADD COLUMN check_at TEXT')
-      if (!columns.has('check_explicit')) db.exec('ALTER TABLE tasks ADD COLUMN check_explicit INTEGER NOT NULL DEFAULT 0')
-      if (!columns.has('schedule_id')) db.exec('ALTER TABLE tasks ADD COLUMN schedule_id TEXT')
-      db.exec('COMMIT')
-    } catch (error) {
-      db.exec('ROLLBACK')
-      throw error
-    }
+    initialize(db)
 
     const insert = db.prepare(`
       INSERT INTO tasks (title, title_key, note, due, check_at, check_explicit, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT DO NOTHING RETURNING *
     `)
     const findActive = db.prepare(`
-      SELECT * FROM tasks WHERE title_key = ? AND due IS ? AND status IN ('pending', 'open')
+      SELECT * FROM tasks WHERE title_key = ? AND due IS ? AND status IN (${activeSql})
     `)
     const findById = db.prepare('SELECT * FROM tasks WHERE id = ?')
     const list = db.prepare(`
-      SELECT * FROM tasks WHERE (? IS NULL OR status = ?)
+      SELECT * FROM tasks WHERE ? = 'all' OR status = ?
+        OR (? = 'active' AND status IN (${confirmedSql}))
+        OR (? = 'unfinished' AND status IN ('open', 'in_progress'))
       ORDER BY due IS NULL, julianday(due), id DESC LIMIT ? OFFSET ?
     `)
+    const phaseCounts = db.prepare(`SELECT status, COUNT(*) AS count FROM tasks WHERE status IN (${confirmedSql}) GROUP BY status`)
     const transition = db.prepare(`
-      UPDATE tasks SET status = ?, updated_at = ?, check_at = ?, schedule_id = ?
+      UPDATE tasks SET status = ?, updated_at = ?, check_at = ?, schedule_id = ?, work_completed_at = ?, reviewed_at = ?
       WHERE id = ? AND status = ? RETURNING *
     `)
     const readSettings = db.prepare('SELECT value FROM settings WHERE id = 1')
     const writeSettings = db.prepare('INSERT INTO settings VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value')
+    const readDailyTime = db.prepare('SELECT time FROM daily_defaults WHERE slot = ?')
+    const writeDailyTime = db.prepare('INSERT INTO daily_defaults VALUES (?, ?) ON CONFLICT (slot) DO UPDATE SET time = excluded.time')
 
     return {
       close: () => db.close(),
+      getDailyTime(slot) { return readDailyTime.get(slot)?.time },
+      saveDailyTime(slot, time) { writeDailyTime.run(slot, time) },
       getSettings() {
         const saved = readSettings.get()
         return readPreferences(saved && JSON.parse(saved.value))
@@ -132,28 +166,39 @@ export function openTaskStore(file, clock = () => new Date()) {
           throw error
         }
       },
-      list({ status = 'open', limit = 20, offset = 0 } = {}) {
-        if (![...statuses, 'all'].includes(status) || !Number.isInteger(limit) || limit < 1 || limit > 50 ||
+      list({ status = 'unfinished', limit = 20, offset = 0 } = {}) {
+        if (![...statuses, 'active', 'unfinished', 'all'].includes(status) || !Number.isInteger(limit) || limit < 1 || limit > 50 ||
             !Number.isSafeInteger(offset) || offset < 0) {
           throw new Error('状态无效或数量超出范围（1–50）。')
         }
-        const filter = status === 'all' ? null : status
-        const rows = list.all(filter, filter, limit + 1, offset)
+        const rows = list.all(status, status, status, status, limit + 1, offset)
         return { tasks: rows.slice(0, limit).map(taskView), has_more: rows.length > limit }
+      },
+      digest() {
+        const counts = new Map(phaseCounts.all().map(row => [row.status, row.count]))
+        return Object.entries(activePhases).map(([status, label]) => ({
+          label,
+          count: counts.get(status) ?? 0,
+          tasks: this.list({ status, limit: 6 }).tasks.map(({ id, title, due }) => ({ id, title, ...(due ? { due } : {}) })),
+        }))
       },
       change(id, action, reminder) {
         const row = this.getRecord(id)
         const changes = {
           confirm: { from: ['pending'], to: 'open' },
-          done: { from: ['open'], to: 'done' },
-          cancel: { from: ['pending', 'open'], to: 'cancelled' },
+          start: { from: ['open'], to: 'in_progress' },
+          done: { from: ['open', 'in_progress'], to: 'review' },
+          finish: { from: ['review'], to: 'done' },
+          cancel: { from: ['pending', ...Object.keys(activePhases)], to: 'cancelled' },
         }
         if (!Object.hasOwn(changes, action)) throw new Error('未知的事项操作。')
         const { from, to } = changes[action]
         if (row.status === to) return { changed: false, task: taskView(row) }
-        if (!from.includes(row.status)) throw new Error(`事项 ${id} 的当前状态为 ${row.status}，无法执行此操作。`)
-        const updated = transition.get(to, clock().toISOString(), reminder?.check_at ?? row.check_at,
-          reminder?.schedule_id ?? row.schedule_id, row.id, row.status)
+        if (!from.includes(row.status)) throw new Error(`事项 ${id} 的当前状态为${statusNames[row.status]}（${row.status}），无法执行此操作。`)
+        const now = clock().toISOString()
+        const updated = transition.get(to, now, reminder?.check_at ?? row.check_at,
+          reminder?.schedule_id ?? row.schedule_id, action === 'done' ? now : row.work_completed_at,
+          action === 'finish' ? now : row.reviewed_at, row.id, row.status)
         if (updated) return { changed: true, task: taskView(updated) }
         const current = findById.get(row.id)
         if (current?.status === to) return { changed: false, task: taskView(current) }

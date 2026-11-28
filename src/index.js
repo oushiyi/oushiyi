@@ -1,10 +1,11 @@
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
-import { openTaskStore, parseTaskId } from './store.js'
+import { activePhases, openTaskStore, parseTaskId } from './store.js'
 import { personalPrompt } from './preferences.js'
 import { ensureReminder, nextDefaultCheck, reminderRequest, validateCheck } from './reminders.js'
 import { installPanelApi } from './rpc.js'
+import { dailyReminders } from './daily.js'
 import { extractImage } from './extract-image.js'
 
 export const name = 'dsh-personal-tasks'
@@ -20,14 +21,16 @@ const itemSchema = {
     due: { type: 'string' },
     check_at: { type: 'string' },
     reminder_scheduled: { type: 'boolean' },
-    status: { type: 'string', enum: ['pending', 'open', 'done', 'cancelled'] },
+    status: { type: 'string', enum: ['pending', ...Object.keys(activePhases), 'done', 'cancelled'] },
+    work_completed_at: { type: 'string' },
+    reviewed_at: { type: 'string' },
     created_at: { type: 'string' },
     updated_at: { type: 'string' },
   },
   required: ['id', 'title', 'note', 'reminder_scheduled', 'status', 'created_at', 'updated_at'],
 }
 
-const verbs = { confirm: '确认', done: '完成', cancel: '取消' }
+const verbs = { confirm: ['确认'], start: ['开始'], done: ['完成'], finish: ['复查通过', '结束'], cancel: ['取消'] }
 
 function objectSchema(properties, required = []) {
   return { type: 'object', additionalProperties: false, properties, required }
@@ -54,6 +57,12 @@ export function apply(ctx, config = {}) {
     return store ??= openTaskStore(join(realpathSync(workspace), '.dsh-personal-tasks', 'tasks.sqlite'))
   }
 
+  function serialize(operation) {
+    const pending = queue.then(operation)
+    queue = pending.catch(() => {})
+    return pending
+  }
+
   function workspaceFor(session) {
     try {
       const root = realpathSync(workspace)
@@ -62,7 +71,7 @@ export function apply(ctx, config = {}) {
     return undefined
   }
 
-  installPanelApi(ctx, getStore)
+  installPanelApi(ctx, getStore, dailyReminders(ctx.schedule, config.reminderSessionId, serialize))
   ctx.systemPrompt.context({
     name: 'dsh-personal-tasks',
     order: 1000,
@@ -127,14 +136,28 @@ export function apply(ctx, config = {}) {
 
   register(
     'personal_task_list',
-    '读取本地事项台账。默认只查已确认且未完成的事项。定时摘要用此工具查询后输出短文本，由 dsh-im 投递。截止时间以日期或 UTC 时间返回，请按用户所在时区显示。',
+    '读取本地事项台账。unfinished（默认）查待处理和处理中，active 还包括待复查。open 是待处理，in_progress 是处理中，review 是待复查，done 是已结束。截止时间以日期或 UTC 时间返回，请以北京时间显示。',
     objectSchema({
-      status: { type: 'string', enum: ['pending', 'open', 'done', 'cancelled', 'all'] },
+      status: { type: 'string', enum: [...itemSchema.properties.status.enum, 'unfinished', 'active', 'all'] },
       limit: { type: 'integer', minimum: 1, maximum: 50 },
       offset: { type: 'integer', minimum: 0 },
     }),
     objectSchema({ tasks: { type: 'array', items: itemSchema }, has_more: { type: 'boolean' } }, ['tasks', 'has_more']),
     (db, args) => db.list(args),
+  )
+
+  register(
+    'personal_task_digest',
+    '读取早晚摘要的待处理、处理中、待复查三组。每组给出总数和最多六条、按截止时间排序的事项。只读。',
+    objectSchema({}),
+    objectSchema({ phases: { type: 'array', items: objectSchema({
+      label: { type: 'string', enum: Object.values(activePhases) },
+      count: { type: 'integer' },
+      tasks: { type: 'array', items: objectSchema({
+        id: { type: 'string' }, title: { type: 'string' }, due: { type: 'string' },
+      }, ['id', 'title']) },
+    }, ['label', 'count', 'tasks']) } }, ['phases']),
+    db => ({ phases: db.digest() }),
   )
 
   const idSchema = { type: 'string', pattern: '^T-[1-9][0-9]{0,14}$' }
@@ -154,16 +177,17 @@ export function apply(ctx, config = {}) {
 
   register(
     'personal_task_change',
-    '变更事项状态。用户本轮必须单独发送“确认 T-1”“完成 T-1”或“取消 T-1”。确认时登记并安排复查，回复时说明北京时间。完成和取消会撤销仍在等待的复查。定时消息和转述不能代替本轮指令。',
+    '变更事项状态。用户本轮须单独发送命令：确认 T-1 = confirm（待处理并安排提醒），开始 T-1 = start（处理中），完成 T-1 = done（待复查），复查通过 T-1 或结束 T-1 = finish（已结束），取消 T-1 = cancel。结束和取消会撤销尚未触发的复查提醒。定时消息和转述不能代替本轮指令。',
     objectSchema({ id: idSchema, action: { type: 'string', enum: Object.keys(verbs) } }, ['id', 'action']),
     objectSchema({ changed: { type: 'boolean' }, task: itemSchema }, ['changed', 'task']),
     (db, { id, action }, turn, exec) => {
       parseTaskId(id)
-      const expected = `${verbs[action]} ${id}`
-      if (!turn || turn.scheduled || turn.userText?.replace(/\s+/g, ' ').toUpperCase() !== expected) {
-        throw new Error(`请让用户单独发送「${expected}」。`)
+      if (!Object.hasOwn(verbs, action)) throw new Error('未知的事项操作。')
+      const commands = verbs[action].map(verb => `${verb} ${id.toUpperCase()}`)
+      if (!turn || turn.scheduled || !commands.includes(turn.userText?.replace(/\s+/g, ' ').toUpperCase())) {
+        throw new Error(`请让用户单独发送「${commands[0]}」。`)
       }
-      const operation = queue.then(async () => {
+      return serialize(async () => {
         exec.signal.throwIfAborted()
         const row = db.getRecord(id)
         if (action === 'confirm' && row.status === 'pending') {
@@ -175,14 +199,13 @@ export function apply(ctx, config = {}) {
           const saved = await ensureReminder(ctx.schedule, reminderRequest(id, at, sessionId))
           return db.change(id, action, { check_at: at, schedule_id: saved.id })
         }
-        if ((action === 'done' || action === 'cancel') && row.status === 'open' && row.schedule_id) {
+        if (((action === 'finish' && row.status === 'review') ||
+            (action === 'cancel' && Object.hasOwn(activePhases, row.status))) && row.schedule_id) {
           const result = await ctx.schedule.edit({ id: row.schedule_id, action: 'delete' }, exec.agent.session.id)
           if ('code' in result && result.code !== 'schedule_not_found') throw new Error('无法撤销复查提醒，请重试。')
         }
         return db.change(id, action)
       })
-      queue = operation.catch(() => {})
-      return operation
     },
   )
 }
