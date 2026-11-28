@@ -10,6 +10,7 @@ import { extractImage } from './extract-image.js'
 import { installIteration, iterationActions } from './iteration.js'
 import { iterationStatuses } from './iteration-store.js'
 import { saveTaskEdit } from './task-edit.js'
+import { parseTaskCommands, phaseVerbs } from './task-commands.js'
 
 export const name = 'dsh-personal-tasks'
 export const inject = ['tools', 'workingDirectory', 'systemPrompt', 'connection', 'schedule']
@@ -32,8 +33,6 @@ const itemSchema = {
   },
   required: ['id', 'title', 'note', 'reminder_scheduled', 'status', 'created_at', 'updated_at'],
 }
-
-const verbs = { confirm: ['确认'], start: ['开始'], done: ['完成'], finish: ['复查通过', '结束'], cancel: ['取消'] }
 
 function objectSchema(properties, required = []) {
   return { type: 'object', additionalProperties: false, properties, required }
@@ -82,6 +81,35 @@ export function apply(ctx, config = {}) {
 
   function applyEdit(db, id, revision, patch, actorSessionId) {
     return saveTaskEdit(db, db.planEdit(id, revision, patch), ctx.schedule, config.reminderSessionId, actorSessionId)
+  }
+
+  async function confirmEdit(db, sessionId, code) {
+    const draft = db.getEditDraft(sessionId, code)
+    const task = await applyEdit(db, draft.id, draft.revision, draft.patch, sessionId)
+    db.forgetEditDraft(sessionId, draft.number)
+    return task
+  }
+
+  async function changeTaskState(db, id, action, sessionId) {
+    const row = db.getRecord(id)
+    if (action === 'confirm' && row.status === 'pending') {
+      const now = new Date()
+      const at = row.check_explicit
+        ? validateCheck(row.check_at, now)
+        : row.check_at && new Date(row.check_at) > now ? row.check_at : nextDefaultCheck(now)
+      const saved = await ensureReminder(ctx.schedule, reminderRequest(id, at, config.reminderSessionId ?? sessionId))
+      return db.change(id, action, { check_at: at, schedule_id: saved.id })
+    }
+    if (((action === 'finish' && row.status === 'review') ||
+        (action === 'cancel' && Object.hasOwn(activePhases, row.status))) && row.schedule_id) {
+      const result = await ctx.schedule.edit({ id: row.schedule_id, action: 'delete' }, sessionId)
+      if ('code' in result && result.code !== 'schedule_not_found') throw new Error('无法撤销复查提醒，请重试。')
+    }
+    return db.change(id, action)
+  }
+
+  function readBatch(turn) {
+    return !turn?.scheduled && turn?.userText ? parseTaskCommands(turn.userText) : []
   }
 
   installPanelApi(ctx, getStore, dailyReminders(ctx.schedule, config.reminderSessionId, serialize), (db, input) =>
@@ -200,7 +228,7 @@ export function apply(ctx, config = {}) {
   })
   register(
     'personal_task_edit',
-    '修改已存在事项的标题、备注、截止时间或复查时间。用户要求修改时先用 preview 传入事项 id 和仅包含明确修改字段的 patch。显示变更前后，提示用户单独回复「确认修改 M-编号」。收到对应的真实用户确认消息才用 confirm 和 edit_id 保存。复查时间独立于截止时间，按北京时间理解。',
+    '修改已存在事项的标题、备注、截止时间或复查时间。用户要求修改时先用 preview 传入事项 id 和仅包含明确修改字段的 patch。显示变更前后，提示用户回复「确认修改 M-编号」。一条确认用 confirm 和 edit_id 保存，多条指令用 personal_task_batch。复查时间独立于截止时间，按北京时间理解。',
     objectSchema({ action: { type: 'string', enum: ['preview', 'confirm'] }, id: idSchema, edit_id: { type: 'string' }, patch: editSchema }, ['action']),
     objectSchema({ task: itemSchema, before: itemSchema, edit_id: { type: 'string' } }, ['task']),
     (db, input, turn, exec) => {
@@ -216,13 +244,10 @@ export function apply(ctx, config = {}) {
         }
         if (input.action !== 'confirm' || typeof input.edit_id !== 'string') throw new TaskEditError('修改指令无效。')
         const code = input.edit_id.toUpperCase()
-        if (turn.userText.replace(/\s+/g, ' ').toUpperCase() !== `确认修改 ${code}`) {
-          throw new TaskEditError(`请让用户单独发送「确认修改 ${code}」。`)
-        }
-        const draft = db.getEditDraft(sessionId, code)
-        const task = await applyEdit(db, draft.id, draft.revision, draft.patch, sessionId)
-        db.forgetEditDraft(sessionId, draft.number)
-        return { task }
+        const commands = readBatch(turn)
+        if (commands.length > 1) throw new TaskEditError('当前消息包含多条指令，请调用 personal_task_batch 一次处理。')
+        if (commands[0]?.action !== 'edit' || commands[0].id !== code) throw new TaskEditError(`请让用户单独发送「确认修改 ${code}」。`)
+        return { task: await confirmEdit(db, sessionId, code) }
       })
     },
   )
@@ -243,34 +268,47 @@ export function apply(ctx, config = {}) {
 
   register(
     'personal_task_change',
-    '变更事项状态。用户本轮须单独发送命令：确认 T-1 = confirm（待处理并安排提醒），开始 T-1 = start（处理中），完成 T-1 = done（待复查），复查通过 T-1 或结束 T-1 = finish（已结束），取消 T-1 = cancel。结束和取消会撤销尚未触发的复查提醒。定时消息和转述不能代替本轮指令。',
-    objectSchema({ id: idSchema, action: { type: 'string', enum: Object.keys(verbs) } }, ['id', 'action']),
+    '执行用户直接发送的一条状态指令：确认 T-1 = confirm（待处理并安排提醒），开始 T-1 = start（处理中），完成 T-1 = done（待复查），复查通过 T-1 或结束 T-1 = finish（已结束），取消 T-1 = cancel。多条命令一次调用 personal_task_batch。定时消息和转述不能代替本轮指令。',
+    objectSchema({ id: idSchema, action: { type: 'string', enum: Object.keys(phaseVerbs) } }, ['id', 'action']),
     objectSchema({ changed: { type: 'boolean' }, task: itemSchema }, ['changed', 'task']),
     (db, { id, action }, turn, exec) => {
       parseTaskId(id)
-      if (!Object.hasOwn(verbs, action)) throw new Error('未知的事项操作。')
-      const commands = verbs[action].map(verb => `${verb} ${id.toUpperCase()}`)
-      if (!turn || turn.scheduled || !commands.includes(turn.userText?.replace(/\s+/g, ' ').toUpperCase())) {
-        throw new Error(`请让用户单独发送「${commands[0]}」。`)
-      }
+      if (!Object.hasOwn(phaseVerbs, action)) throw new Error('未知的事项操作。')
+      const commands = readBatch(turn)
+      const canonicalId = id.toUpperCase()
+      if (commands.length > 1) throw new Error('当前消息包含多条指令，请调用 personal_task_batch 一次处理。')
+      if (commands[0]?.action !== action || commands[0].id !== canonicalId) throw new Error(`请让用户单独发送「${phaseVerbs[action][0]} ${canonicalId}」。`)
       return serialize(async () => {
         exec.signal.throwIfAborted()
-        const row = db.getRecord(id)
-        if (action === 'confirm' && row.status === 'pending') {
-          const now = new Date()
-          const at = row.check_explicit
-            ? validateCheck(row.check_at, now)
-            : row.check_at && new Date(row.check_at) > now ? row.check_at : nextDefaultCheck(now)
-          const sessionId = config.reminderSessionId ?? exec.agent.session.id
-          const saved = await ensureReminder(ctx.schedule, reminderRequest(id, at, sessionId))
-          return db.change(id, action, { check_at: at, schedule_id: saved.id })
+        return changeTaskState(db, canonicalId, action, exec.agent.session.id)
+      })
+    },
+  )
+
+  register(
+    'personal_task_batch',
+    '执行用户本轮在同一条消息中直接发送的多条事项指令。支持换行、逗号、顿号、分号分隔，也支持「确认 T-5、T-7」这样的同类简写。工具直接读取真实用户消息，不接收模型生成的命令。支持确认、开始、完成、复查通过、结束、取消和确认修改。按原顺序执行，每条独立判定。用结果简短汇报成功和失败。',
+    objectSchema({}),
+    objectSchema({ results: { type: 'array', items: objectSchema({
+      command: { type: 'string' }, ok: { type: 'boolean' }, changed: { type: 'boolean' }, task: itemSchema, error: { type: 'string' },
+    }, ['command', 'ok']) } }, ['results']),
+    (db, _args, turn, exec) => {
+      const commands = readBatch(turn)
+      if (commands.length < 2) throw new Error('请在同一条消息里直接发送 2–20 条事项指令，用换行、顿号或逗号隔开。')
+      return serialize(async () => {
+        const results = []
+        const sessionId = exec.agent.session.id
+        for (const { command, action, id } of commands) {
+          exec.signal.throwIfAborted()
+          try {
+            const detail = action === 'edit' ? { task: await confirmEdit(db, sessionId, id), changed: true }
+              : await changeTaskState(db, id, action, sessionId)
+            results.push({ command, ok: true, ...detail })
+          } catch (error) {
+            results.push({ command, ok: false, error: error.code ? '事项或复查提醒未能更新，请重试。' : error.message })
+          }
         }
-        if (((action === 'finish' && row.status === 'review') ||
-            (action === 'cancel' && Object.hasOwn(activePhases, row.status))) && row.schedule_id) {
-          const result = await ctx.schedule.edit({ id: row.schedule_id, action: 'delete' }, exec.agent.session.id)
-          if ('code' in result && result.code !== 'schedule_not_found') throw new Error('无法撤销复查提醒，请重试。')
-        }
-        return db.change(id, action)
+        return { results }
       })
     },
   )

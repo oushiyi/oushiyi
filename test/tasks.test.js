@@ -52,6 +52,7 @@ test('tools only change the scoped ledger on an exact current user command', asy
   const workspace = mkdtempSync(join(tmpdir(), 'dsh-personal-tools-'))
   const tools = new Map()
   const schedules = new Map()
+  let nextScheduleId = 1
   let failScheduleUpdate = false
   let route
   let prompt
@@ -65,7 +66,7 @@ test('tools only change the scoped ledger on an exact current user command', asy
     schedule: {
       catalog: async () => [...schedules.values()],
       create: async request => {
-        const item = { ...request, ...scheduleRecord(request.timing), id: `schedule-${schedules.size + 1}`, status: 'active' }
+        const item = { ...request, ...scheduleRecord(request.timing), id: `schedule-${nextScheduleId++}`, status: 'active' }
         schedules.set(item.id, item)
         return item
       },
@@ -204,6 +205,29 @@ test('tools only change the scoped ledger on an exact current user command', asy
   assert.equal((await call('change', { id: task.id, action: 'finish' })).task.status, 'done')
   assert.deepEqual((await call('digest', {})).phases.map(phase => phase.count), [0, 0, 0])
   assert.equal(schedules.has('schedule-1'), false)
+  emit('turn/end')
+  emit('turn/start')
+  message('user', '登记两件批量测试事项')
+  const { task: first } = await call('propose', { title: '批量测试一' })
+  const { task: second } = await call('propose', { title: '批量测试二' })
+  emit('turn/end')
+  emit('turn/start')
+  message('user', `确认 ${first.id}；取消其他`)
+  await assert.rejects(call('batch', {}), /直接发送 2–20 条/)
+  assert.equal((await call('get', { id: first.id })).status, 'pending')
+  emit('turn/end')
+  emit('turn/start')
+  message('user', `确认 ${first.id}、${second.id}\n取消 T-999999\n开始 ${first.id}`)
+  const batch = await call('batch', {})
+  assert.deepEqual(batch.results.map(result => result.ok), [true, true, false, true])
+  assert.equal(batch.results[2].command, '取消 T-999999')
+  assert.equal((await call('get', { id: first.id })).status, 'in_progress')
+  assert.equal((await call('get', { id: second.id })).status, 'open')
+  emit('turn/end')
+  emit('turn/start')
+  message('user', `取消 ${first.id}、${second.id}`)
+  assert.deepEqual((await call('batch', {})).results.map(result => result.task.status), ['cancelled', 'cancelled'])
+  assert.equal(schedules.size, 1)
 })
 
 function scheduleRecord(timing) {
