@@ -1,9 +1,14 @@
 {
   "name": "dsh-personal-tasks",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local personal task ledger for DeepSeek Harness and dsh-im",
   "type": "module",
   "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./package.json": "./package.json"
+  },
   "files": ["src", "cordis.patch.yml"],
   "scripts": {
     "test": "node --test"
@@ -13,7 +18,11 @@
     "dsh": "0.2.2-rc.5"
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" }
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-client-ui-renderer"]
+    }
   },
   "repository": {
     "type": "git",
