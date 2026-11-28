@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { createIterationRunner } from './iteration-runner.js'
+import { askIterationModel, iterationModelRoute } from './iteration-model.js'
 
 const navigation = { confirm: '确认需求', decline: '不做需求', retry: '重试开发' }
 export const iterationActions = ['propose', 'confirm', 'decline', 'offer', 'choose', 'retry', 'get', 'list']
@@ -18,6 +19,7 @@ function validateOptions(input) {
 
 export function installIteration(ctx, config, workspace, run = createIterationRunner(ctx, config, workspace)) {
   const enabled = Boolean(config.reminderSessionId && config.iterationRepository && config.iterationDirectory)
+  const route = iterationModelRoute(config.iterationModel)
   const controller = new AbortController()
   let job
 
@@ -42,9 +44,13 @@ export function installIteration(ctx, config, workspace, run = createIterationRu
   }
 
   return {
-    enabled, isOwner,
+    enabled, isOwner, route,
     async dispose() { controller.abort(); await job },
-    async execute(items, args, turn, agent) {
+    async consult(question, turn, agent, signal) {
+      if (!isOwner(agent.session) || !turn?.userText || turn.scheduled) throw new Error('插件咨询仅接受已配置会话中的直接提问。')
+      return { answer: await askIterationModel(ctx, route, 'consult', question, signal), model: route.model }
+    },
+    async execute(items, args, turn, agent, signal) {
       controller.signal.throwIfAborted()
       if (!isOwner(agent.session)) throw new Error('需求迭代仅在已配置的助手会话中可用。')
       const { action, id, requirement, options, selection } = args
@@ -55,7 +61,15 @@ export function installIteration(ctx, config, workspace, run = createIterationRu
       const key = id?.toUpperCase()
       const typed = turn.userText.replace(/\s+/g, ' ').toUpperCase()
       if (action === 'offer') {
-        return { items: [items.advance(key, 'offer', { options: validateOptions(options) })] }
+        const current = items.get(key)
+        if (current.status !== 'confirmed') throw new Error('当前需求不在此操作对应的阶段，请先查询状态。')
+        let proposed = options
+        if (route) {
+          const answer = await askIterationModel(ctx, route, 'options', current.requirement, signal)
+          try { proposed = JSON.parse(answer.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')) }
+          catch { throw new Error('插件开发模型返回的方案格式无效，可以再次请求生成。') }
+        }
+        return { items: [items.advance(key, 'offer', { options: validateOptions(proposed) })] }
       }
       if (action !== 'choose' && !Object.hasOwn(navigation, action)) throw new Error('未知的需求操作。')
       const expected = action === 'choose' ? `选择方案 ${key} ${selection}` : `${navigation[action]} ${key}`

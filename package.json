@@ -1,6 +1,6 @@
 {
   "name": "dsh-personal-tasks",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Local personal task ledger for DeepSeek Harness and dsh-im",
   "type": "module",
   "main": "src/index.js",

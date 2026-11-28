@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { iterationModelRoute } from './iteration-model.js'
 
 const runFile = promisify(execFile)
 // The Windows Harness sandbox denies the child-process test isolation used by Node.
@@ -24,6 +25,7 @@ function changedSummary(text) {
 
 export function createIterationRunner(ctx, config, workspace) {
   const { iterationRepository, iterationDirectory } = config
+  const route = iterationModelRoute(config.iterationModel)
   return async function develop(item, originatingAgent, cancellation) {
     const signal = AbortSignal.any([cancellation, AbortSignal.timeout(20 * 60 * 1000)])
     let checkout
@@ -56,7 +58,7 @@ export function createIterationRunner(ctx, config, workspace) {
       if (preset.sandbox !== 'workspace-write') throw new Error('开发会话必须使用 Harness 的工作区内修改权限。')
       permissions.set(worker.session, 'workspace-write')
       worker.session.append('approval/policy', { policy: 'never' })
-      const model = originatingAgent.model?.current()
+      const model = route ?? originatingAgent.model?.current()
       if (model) worker.model.select(model)
 
       const specification = JSON.stringify({ requirement: item.requirement, option: item.options[item.selected - 1] })
@@ -83,7 +85,9 @@ export function createIterationRunner(ctx, config, workspace) {
       worker.followup({ id: `message-${randomUUID()}`, role: 'user', source: { kind: 'personal-task-iteration' }, content: [{ type: 'text', text }] })
       await worker.whenIdle()
       signal.throwIfAborted()
-      if (finishReason !== 'completed') throw new Error('Harness 开发会话未正常完成，请查看本地开发会话后重试。')
+      if (finishReason !== 'completed') throw new Error(route
+        ? `开发模型 ${route.model} 未完成，请检查 Harness 中的模型权限、网络或开发会话后重试。`
+        : 'Harness 开发会话未正常完成，请查看本地开发会话后重试。')
 
       const [changes, status] = await Promise.all([
         git(checkout, signal, 'diff', '--name-only', base),

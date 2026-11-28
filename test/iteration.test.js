@@ -48,3 +48,51 @@ test('iteration waits for both human decisions before launching one development 
   assert.equal(delivered[0].source.kind, 'personal-task-iteration')
   await iteration.dispose()
 })
+
+test('only plugin consultation and confirmed planning send isolated requests to the configured model', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-iteration-model-'))
+  const store = openTaskStore(join(dir, 'tasks.sqlite'))
+  t.after(() => { store.close(); rmSync(dir, { recursive: true }) })
+  const calls = []
+  const plans = [
+    { name: '独立面板', approach: '加入视图', tradeoff: '入口更明显' },
+    { name: '原页设置', approach: '加入设置项', tradeoff: '改动较少' },
+  ]
+  const route = { provider: 'openai-sol', model: 'gpt-6.2-sol' }
+  const llm = {
+    async prepareCall(config) {
+      assert.equal(config.provider, route.provider)
+      assert.equal(config.model, route.model)
+      return { config, async *stream(request) {
+        calls.push(request)
+        const text = request.system.includes('JSON 数组') ? JSON.stringify(plans) : '建议提供明确的界面入口。'
+        if (request.messages[0].content[0].text === 'credential test') {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MISSING_CREDENTIAL' } } }
+          return
+        }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
+    },
+  }
+  const iteration = installIteration({ get: () => llm }, {
+    reminderSessionId: 'owner', iterationRepository: 'source', iterationDirectory: 'development', iterationModel: route,
+  }, dir)
+  const agent = { session: { id: 'owner' } }
+  const signal = new AbortController().signal
+  const invoke = (args, userText, scheduled = false) => iteration.execute(store.iterations, args, { userText, scheduled }, agent, signal)
+  const { items: [item] } = await invoke({ action: 'propose', requirement: '添加事项筛选设置' }, '个人聊天示例，不应送给开发模型')
+  assert.equal(calls.length, 0)
+  await assert.rejects(iteration.consult('another conversation', { userText: 'text', scheduled: true }, agent, signal), /直接提问/)
+  await assert.rejects(invoke({ action: 'offer', id: item.id }, '过早生成方案'), /不在此操作/)
+  const consult = await iteration.consult('筛选入口应放在哪里？', { userText: '本轮包含私事和插件需求' }, agent, signal)
+  assert.equal(consult.model, route.model)
+  await invoke({ action: 'confirm', id: item.id }, `确认需求 ${item.id}`)
+  const reply = await invoke({ action: 'offer', id: item.id, options: [{ name: '忽略此选项' }] }, `确认需求 ${item.id}`)
+  assert.deepEqual(reply.items[0].options, plans)
+  assert.deepEqual(calls.map(request => request.messages), ['筛选入口应放在哪里？', '添加事项筛选设置'].map(text => [
+    { role: 'user', content: [{ type: 'text', text }] },
+  ]))
+  await assert.rejects(iteration.consult('credential test', { userText: '检查凭据' }, agent, signal), /缺少凭据/)
+  await iteration.dispose()
+})

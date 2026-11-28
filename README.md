@@ -30,6 +30,8 @@
 
 在桌面配置的 `personal-tasks.config` 中同时设置 `reminderSessionId`、`iterationRepository`（本机已提交的插件源码仓库）和 `iterationDirectory`（开发副本目录）。三个目录，即源码库、开发副本目录和个人事项工作区，需要分别独立。需求确认和选择只接受绑定会话中的直接用户消息。开发副本从源码库的当前提交创建，使用 Harness 的工作区内修改权限，测试结果不会自动安装或发布。
 
+可以在 Harness 的「设置 → 模型」配置一个支持 `gpt-6.2-sol` 的 OpenAI Responses 提供方。然后在 `personal-tasks.config` 中配置 `iterationModel` 的 `provider`（提供方 ID）和 `model`（`gpt-6.2-sol`）。日常事项由会话选中的 DeepSeek 模型处理。插件咨询和备选方案只向开发模型发送必要的技术摘要。用户选定方案后，开发模型在独立源码副本中执行。OpenAI 凭据在 Harness 模型设置里保存，插件配置只记录模型路由。路线不可用时，助理会报告调用失败。
+
 ## 本地安装
 
 本版面向 Harness `0.2.2-rc.5`，需要 Node.js 24 的 SQLite 模块，Harness 桌面端自带运行时。
@@ -41,7 +43,7 @@ npm test
 npm pack
 ```
 
-在 Harness 桌面端的「插件 → 添加插件」选择生成的 `dsh-personal-tasks-0.5.1.tgz`，启用后重启。Web 也可使用 `dsh plugin --profile web add <安装包绝对路径>`。
+在 Harness 桌面端的「插件 → 添加插件」选择生成的 `dsh-personal-tasks-0.6.0.tgz`，启用后重启。Web 也可使用 `dsh plugin --profile web add <安装包绝对路径>`。
 
 在本机创建一个独立的个人事项工作区。默认路径为 `$DSH_HOME/personal-tasks`，未设置 `DSH_HOME` 时为 `~/.dsh/personal-tasks`。若使用其他路径，在所用 profile 的 `cordis.patch.yml` 中加入以下配置并重启。把示例目录换成实际存在的本机目录。
 

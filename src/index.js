@@ -119,7 +119,7 @@ export function apply(ctx, config = {}) {
     order: 1000,
     required: true,
     interpolate: false,
-    text: ({ agent }) => agent && workspaceFor(agent.session) ? personalPrompt(getStore().getSettings(), iteration.isOwner(agent.session)) : '',
+    text: ({ agent }) => agent && workspaceFor(agent.session) ? personalPrompt(getStore().getSettings(), iteration.isOwner(agent.session), iteration.route?.model) : '',
   })
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start') {
@@ -190,7 +190,13 @@ export function apply(ctx, config = {}) {
         id, requirement: { type: 'string' }, status: { type: 'string', enum: iterationStatuses }, options,
         selected: { oneOf: [{ type: 'integer' }, { type: 'null' }] }, result: { type: 'string' },
       }, ['id', 'requirement', 'status', 'options', 'selected', 'result']) } }, ['items']),
-      (db, args, turn, exec) => iteration.execute(db.iterations, args, turn, exec.agent),
+      (db, args, turn, exec) => iteration.execute(db.iterations, args, turn, exec.agent, exec.signal),
+    )
+    if (iteration.route) register('personal_plugin_consult',
+      '用配置的 GPT 模型分析个人事项插件本身的功能、故障、优化或修改建议。question 只包括必要的插件问题摘要和技术细节，省略普通事项、聊天原文和账号信息。日常事项和提醒勿调用。只咨询，不开始修改代码。',
+      objectSchema({ question: { type: 'string' } }, ['question']),
+      objectSchema({ answer: { type: 'string' }, model: { type: 'string' } }, ['answer', 'model']),
+      (_db, { question }, turn, exec) => iteration.consult(question, turn, exec.agent, exec.signal),
     )
   }
 
